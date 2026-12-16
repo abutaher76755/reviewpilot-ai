@@ -196,8 +196,7 @@ def dashboard():
         "SELECT COUNT(*) n FROM drafts WHERE status='Pending approval'"
     ).fetchone()["n"]
     approved = conn.execute(
-        "SELECT COUNT(*) n FROM drafts WHERE status='Approved'"
-    ).fetchone()["n"]
+   IndentationError: expected an indented block after function definition on line 199
     recent = conn.execute("""
         SELECT d.*,c.name company FROM drafts d
         JOIN companies c ON c.id=d.company_id
