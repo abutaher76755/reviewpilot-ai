@@ -3,6 +3,7 @@ import sqlite3
 import secrets
 from datetime import datetime, timezone
 from functools import wraps
+from html import escape
 
 from flask import (
     Flask, request, redirect, url_for, session, flash,
@@ -103,7 +104,7 @@ main{max-width:1100px;margin:auto;padding:20px}.card{background:var(--panel);bor
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.metric{font-size:30px;font-weight:800;color:#8fc4ff}
 label{display:block;margin:12px 0 5px;color:#c8d6e9}input,textarea,select{width:100%;padding:12px;border-radius:8px;border:1px solid #405675;background:#f4f7fb;color:#172033;font:inherit}
 textarea{min-height:150px;resize:vertical}button,.btn{display:inline-block;border:0;border-radius:8px;padding:10px 14px;background:var(--blue);color:white;font-weight:650;cursor:pointer}
-.secondary{background:#344760}.danger{background:#a83c46}.muted{color:var(--muted);font-size:13px}.tag{display:inline-block;border-radius:20px;padding:4px 9px;background:#263e60;font-size:12px}
+button:disabled{opacity:.5;cursor:not-allowed}.secondary{background:#344760}.danger{background:#a83c46}.muted{color:var(--muted);font-size:13px}.tag{display:inline-block;border-radius:20px;padding:4px 9px;background:#263e60;font-size:12px}
 .row{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.flash{padding:11px;border-radius:8px;background:#49391f;margin-bottom:10px}
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.content{white-space:pre-wrap;line-height:1.6;overflow-wrap:anywhere}
@@ -196,7 +197,8 @@ def dashboard():
         "SELECT COUNT(*) n FROM drafts WHERE status='Pending approval'"
     ).fetchone()["n"]
     approved = conn.execute(
-   IndentationError: expected an indented block after function definition on line 199
+        "SELECT COUNT(*) n FROM drafts WHERE status='Approved'"
+    ).fetchone()["n"]
     recent = conn.execute("""
         SELECT d.*,c.name company FROM drafts d
         JOIN companies c ON c.id=d.company_id
@@ -221,9 +223,9 @@ def dashboard():
     if recent:
         for draft in recent:
             body += (
-                f"""<p><a href="{url_for('draft_detail', draft_id=draft['id'])}">"""
-                f"""{draft['title']}</a> · {draft['company']} · """
-                f"""<span class="tag">{draft['status']}</span></p>"""
+                f'<p><a href="{url_for("draft_detail", draft_id=draft["id"])}">'
+                f'{escape(draft["title"])}</a> · {escape(draft["company"])} · '
+                f'<span class="tag">{escape(draft["status"])}</span></p>'
             )
     else:
         body += '<p class="muted">No drafts yet. Add a company to get started.</p>'
@@ -236,35 +238,27 @@ def dashboard():
 @login_required
 def companies():
     conn = db()
-
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         website = request.form.get("website", "").strip()
         facts = request.form.get("facts", "").strip()
-
         if name:
             conn.execute(
-                """INSERT INTO companies(name,website,facts,created_at)
-                VALUES(?,?,?,?)""",
-                (
-                    name, website, facts,
-                    datetime.now(timezone.utc).isoformat(timespec="seconds")
-                )
+                "INSERT INTO companies(name,website,facts,created_at) VALUES(?,?,?,?)",
+                (name, website, facts,
+                 datetime.now(timezone.utc).isoformat(timespec="seconds"))
             )
             conn.commit()
+            conn.close()
             log("Added company: " + name)
             flash("Company added.")
         else:
+            conn.close()
             flash("Company name is required.")
-
-        conn.close()
         return redirect(url_for("companies"))
 
-    rows = conn.execute(
-        "SELECT * FROM companies ORDER BY name"
-    ).fetchall()
+    rows = conn.execute("SELECT * FROM companies ORDER BY name").fetchall()
     conn.close()
-
     body = """<section class="card"><h2>Company management</h2>
     <form method="post"><label>Company name</label><input name="name" required>
     <label>Official website</label><input name="website" placeholder="https://example.com">
@@ -275,16 +269,16 @@ Do not enter invented customer experiences."></textarea>
     <section class="card"><h3>Saved companies</h3>"""
 
     for row in rows:
-        body += f"""<div class="row"><div><b>{row['name']}</b>
-        <p class="muted">{row['website'] or 'No website'} ·
-        {len(row['facts'] or '')} fact characters</p></div>
-        <a href="{url_for('company_delete', company_id=row['id'])}"
-        onclick="return confirm('Delete this company and its drafts?')">Delete</a>
-        </div><hr>"""
-
+        body += (
+            f'<div class="row"><div><b>{escape(row["name"])}</b>'
+            f'<p class="muted">{escape(row["website"] or "No website")} · '
+            f'{len(row["facts"] or "")} fact characters</p></div>'
+            f'<a href="{url_for("company_delete", company_id=row["id"])}" '
+            f'onclick="return confirm(\'Delete this company and its drafts?\')">Delete</a>'
+            '</div><hr>'
+        )
     if not rows:
         body += '<p class="muted">No companies added yet.</p>'
-
     body += "</section>"
     return page(body, "Companies")
 
@@ -297,19 +291,16 @@ def company_delete(company_id):
     conn.commit()
     conn.close()
     log(f"Deleted company #{company_id}")
+    flash("Company deleted.")
     return redirect(url_for("companies"))
 
 
 def generate_content(title, company, kind, length, facts):
     api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
-        return None, (
-            "Groq API is not connected. Add GROQ_API_KEY in Render Environment."
-        )
-
+        return None, "Groq API is not connected. Add GROQ_API_KEY in Render Environment."
     try:
         from groq import Groq
-
         client = Groq(api_key=api_key)
         prompt = f"""Create an original {kind} of about {length} words for {company}.
 Title: {title}
@@ -318,31 +309,24 @@ Do not invent customer reviews, testimonials, ratings, purchases,
 personal experiences, product features, guarantees or claims.
 If facts are insufficient, clearly identify what needs verification.
 Write clearly, naturally and professionally."""
-
         response = client.chat.completions.create(
-            model=os.environ.get(
-                "GROQ_MODEL", "llama-3.3-70b-versatile"
-            ),
+            model=os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
             messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You write accurate content based only on supplied "
-                        "verified facts. Never fabricate customer experiences."
-                    )
-                },
+                {"role": "system", "content": (
+                    "You write accurate content based only on supplied verified facts. "
+                    "Never fabricate customer experiences."
+                )},
                 {"role": "user", "content": prompt}
             ],
             temperature=0.7,
             max_tokens=2500
         )
-
         content = response.choices[0].message.content
         if not content:
             return None, "Groq returned an empty response. Please try again."
         return content, None
-
     except Exception as exc:
+        app.logger.exception("Groq generation failed")
         return None, "Groq generation failed: " + str(exc)[:180]
 
 
@@ -363,39 +347,35 @@ def new_draft():
         facts = request.form.get("facts", "").strip()
         kind = request.form.get("kind", "Blog article")
         length = request.form.get("length", "600")
-
         if not company or not title or not facts:
+            conn.close()
             flash("Choose a company and provide a title and verified facts.")
-        else:
-            content, error = generate_content(
-                title, company["name"], kind, length, facts
-            )
+            return redirect(url_for("new_draft"))
 
-            if error:
-                flash(error)
-            else:
-                now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                cur = conn.execute(
-                    """INSERT INTO drafts
-                    (company_id,title,content,content_type,status,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?)""",
-                    (
-                        company["id"], title, content, kind, "Draft", now, now
-                    )
-                )
-                conn.commit()
-                draft_id = cur.lastrowid
-                conn.close()
-                log(f"Created draft #{draft_id}: {title}")
-                return redirect(url_for("draft_detail", draft_id=draft_id))
+        content, error = generate_content(title, company["name"], kind, length, facts)
+        if error:
+            conn.close()
+            flash(error)
+            return redirect(url_for("new_draft"))
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        cur = conn.execute(
+            """INSERT INTO drafts
+            (company_id,title,content,content_type,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,?,?)""",
+            (company["id"], title, content, kind, "Draft", now, now)
+        )
+        conn.commit()
+        draft_id = cur.lastrowid
+        conn.close()
+        log(f"Created draft #{draft_id}: {title}")
+        return redirect(url_for("draft_detail", draft_id=draft_id))
 
     conn.close()
-
     options = "".join(
-        f'<option value="{company["id"]}">{company["name"]}</option>'
+        f'<option value="{company["id"]}">{escape(company["name"])}</option>'
         for company in companies_list
     )
-
     body = f"""<section class="card"><h2>AI content generator</h2>
     <p class="muted">Creates drafts from supplied verified company information.
     It does not create fake customer reviews.</p>
@@ -407,20 +387,14 @@ def new_draft():
     <option>Customer support article</option><option>Social media post</option>
     <option>Company announcement</option></select>
     <label>Approximate length</label><select name="length">
-    <option value="300">300 words</option>
-    <option value="600" selected>600 words</option>
+    <option value="300">300 words</option><option value="600" selected>600 words</option>
     <option value="900">900 words</option></select>
     <label>Verified facts / source notes</label>
     <textarea name="facts" required placeholder="Paste official facts here"></textarea>
-    <button {" " if companies_list else "disabled"}>Generate draft</button>
+    <button {"" if companies_list else "disabled"}>Generate draft</button>
     </form></section>"""
-
     if not companies_list:
-        body += (
-            '<section class="card">First <a href="/companies">add a company</a>, '
-            'then create a draft.</section>'
-        )
-
+        body += '<section class="card">First <a href="/companies">add a company</a>, then create a draft.</section>'
     return page(body, "Create content")
 
 
@@ -434,24 +408,17 @@ def drafts():
         ORDER BY d.id DESC
     """).fetchall()
     conn.close()
-
     body = "<h2>Draft library</h2>"
     if not rows:
         body += '<section class="card muted">No drafts yet.</section>'
-
     for draft in rows:
-        preview = (
-            (draft["content"] or "")[:320]
-            .replace("<", "&lt;").replace(">", "&gt;")
-        )
+        preview = escape((draft["content"] or "")[:320])
         body += f"""<section class="card"><div class="row">
-        <h3>{draft['title']}</h3><span class="tag">{draft['status']}</span></div>
-        <p class="muted">{draft['company']} · {draft['content_type']} ·
+        <h3>{escape(draft['title'])}</h3><span class="tag">{escape(draft['status'])}</span></div>
+        <p class="muted">{escape(draft['company'])} · {escape(draft['content_type'])} ·
         {len((draft['content'] or '').split())} words</p>
         <p class="content">{preview}...</p>
-        <a class="btn" href="{url_for('draft_detail', draft_id=draft['id'])}">
-        Open draft</a></section>"""
-
+        <a class="btn" href="{url_for('draft_detail', draft_id=draft['id'])}">Open draft</a></section>"""
     return page(body, "Draft library")
 
 
@@ -462,7 +429,6 @@ def draft_detail(draft_id):
     draft = conn.execute(
         "SELECT * FROM drafts WHERE id=?", (draft_id,)
     ).fetchone()
-
     if not draft:
         conn.close()
         abort(404)
@@ -471,7 +437,6 @@ def draft_detail(draft_id):
         action = request.form.get("action")
         content = request.form.get("content", draft["content"])
         status = draft["status"]
-
         if action == "submit":
             status = "Pending approval"
         elif action == "approve":
@@ -480,14 +445,10 @@ def draft_detail(draft_id):
             status = "Rejected"
         elif action == "reset":
             status = "Draft"
-
         conn.execute(
             "UPDATE drafts SET content=?,status=?,updated_at=? WHERE id=?",
-            (
-                content, status,
-                datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                draft_id
-            )
+            (content, status,
+             datetime.now(timezone.utc).isoformat(timespec="seconds"), draft_id)
         )
         conn.commit()
         conn.close()
@@ -496,12 +457,11 @@ def draft_detail(draft_id):
         return redirect(url_for("draft_detail", draft_id=draft_id))
 
     conn.close()
-
     body = f"""<section class="card"><div class="row">
-    <h2>{draft['title']}</h2><span class="tag">{draft['status']}</span></div>
-    <p class="muted">{draft['content_type']} · Draft #{draft_id}</p>
+    <h2>{escape(draft['title'])}</h2><span class="tag">{escape(draft['status'])}</span></div>
+    <p class="muted">{escape(draft['content_type'])} · Draft #{draft_id}</p>
     <form method="post"><label>Content</label>
-    <textarea name="content" style="min-height:360px">{draft['content']}</textarea>
+    <textarea name="content" style="min-height:360px">{escape(draft['content'])}</textarea>
     <div class="actions">
     <button class="secondary" name="action" value="save">Save edits</button>
     <button name="action" value="submit">Submit for approval</button>
@@ -511,7 +471,6 @@ def draft_detail(draft_id):
     </div></form></section>
     <p class="muted">Approval records internal workflow status.
     Publishing must use a platform's authorized API and follow its rules.</p>"""
-
     return page(body, "Draft detail")
 
 
@@ -523,14 +482,11 @@ def activity():
         "SELECT * FROM activity ORDER BY id DESC LIMIT 100"
     ).fetchall()
     conn.close()
-
     body = "<section class='card'><h2>Activity history</h2>"
     for row in rows:
-        body += f"<p>{row['created_at']} · {row['message']}</p><hr>"
-
+        body += f"<p>{escape(row['created_at'])} · {escape(row['message'])}</p><hr>"
     if not rows:
         body += "<p class='muted'>No activity yet.</p>"
-
     body += "</section>"
     return page(body, "Activity")
 
@@ -542,4 +498,4 @@ if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 5000))
-                                 )
+    )
