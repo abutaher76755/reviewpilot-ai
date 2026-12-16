@@ -196,11 +196,34 @@ def company_delete(company_id):
     conn.close()
     log(f"Deleted company #{company_id}")
     return redirect(url_for("companies"))
-
-def generate_content(title, company, kind, length, facts):
-    api_key = os.environ.get("OPENAI_API_KEY")
+    def generate_content(title, company, kind, length, facts):
+    api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
-        return None, "AI is not connected. Add OPENAI_API_KEY in Render Environment to enable generation."
+        return None, "Groq API is not connected. Add GROQ_API_KEY in Render."
+
+    try:
+        from groq import Groq
+        client = Groq(api_key=api_key)
+
+        prompt = f"""Create an original {kind} of about {length} words for {company}.
+Title: {title}
+Use ONLY these verified facts: {facts}
+Do not invent customer reviews, testimonials, ratings, or experiences.
+If facts are insufficient, clearly identify what needs verification.
+Write naturally and professionally."""
+
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.7,
+            max_tokens=2500
+        )
+
+        return response.choices[0].message.content, None
+
+    except Exception as exc:
+        return None, "Groq generation failed: " + str(exc)[:180]
+
     try:
         from openai import OpenAI
         client = OpenAI(api_key=api_key)
