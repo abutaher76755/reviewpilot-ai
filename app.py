@@ -3,238 +3,238 @@ import csv
 import io
 import sqlite3
 import secrets
-import threading
-import time
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import wraps
 from html import escape
 
 from flask import (
     Flask, request, redirect, url_for, session, flash,
-    render_template_string, abort, Response
+    render_template_string, send_file, Response
 )
-from werkzeug.security import generate_password_hash, check_password_hash
+
+try:
+    from groq import Groq
+except ImportError:
+    Groq = None
+
+APP_NAME = "ReviewPilot AI"
+DB_PATH = os.environ.get("DATABASE_PATH", "reviewpilot.db")
+SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
-DB_PATH = os.environ.get("DATABASE_PATH", "reviewpilot.db")
-
-
-def now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+app.secret_key = SECRET_KEY
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 
 def db():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 def init_db():
-    conn = db()
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS companies (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        website TEXT DEFAULT '',
-        facts TEXT DEFAULT '',
-        created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS drafts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        company_id INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        content TEXT NOT NULL,
-        content_type TEXT NOT NULL DEFAULT 'Blog article',
-        status TEXT NOT NULL DEFAULT 'Draft',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
-    );
-    CREATE TABLE IF NOT EXISTS activity (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        message TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS automation_settings (
-        id INTEGER PRIMARY KEY CHECK (id=1),
-        enabled INTEGER NOT NULL DEFAULT 0,
-        company_id INTEGER,
-        content_type TEXT NOT NULL DEFAULT 'Blog article',
-        title_prefix TEXT NOT NULL DEFAULT 'Scheduled content',
-        facts TEXT NOT NULL DEFAULT '',
-        quantity INTEGER NOT NULL DEFAULT 1,
-        interval_hours INTEGER NOT NULL DEFAULT 24,
-        next_run TEXT DEFAULT '',
-        last_run TEXT DEFAULT '',
-        FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE SET NULL
-    );
-    """)
-    conn.execute("""
-        INSERT OR IGNORE INTO automation_settings
-        (id, enabled, quantity, interval_hours)
-        VALUES (1, 0, 1, 24)
-    """)
-
-    username = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
-    password = os.environ.get("ADMIN_PASSWORD", "")
-    user = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-    if not user:
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS companies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                website TEXT DEFAULT '',
+                notes TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS drafts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_id INTEGER,
+                company_name TEXT DEFAULT '',
+                topic TEXT NOT NULL,
+                content TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft',
+                batch_id TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(company_id) REFERENCES companies(id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        # Compatibility with an earlier app.py database
+        for column, definition in [
+            ("company_name", "TEXT DEFAULT ''"),
+            ("batch_id", "TEXT DEFAULT ''"),
+            ("updated_at", "TEXT DEFAULT ''"),
+        ]:
+            try:
+                conn.execute(f"ALTER TABLE drafts ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                pass
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS automation_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                company_name TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                instructions TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                draft_id INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        # Render environment variables are the source of truth for the configured admin.
+        # This updates an existing account too, so changing ADMIN_PASSWORD fixes stale DB credentials.
+        username = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
+        password = os.environ.get("ADMIN_PASSWORD", "")
         if not password:
-            password = secrets.token_urlsafe(18)
-            print("INITIAL_ADMIN_PASSWORD=" + password)
-        conn.execute(
-            "INSERT INTO users(username,password_hash) VALUES(?,?)",
-            (username, generate_password_hash(password))
-        )
-    conn.commit()
-    conn.close()
+            # Backward-compatible first boot only; set a strong password in Render immediately.
+            password = "admin123"
+        existing = conn.execute(
+            "SELECT id FROM users WHERE username=?", (username,)
+        ).fetchone()
+        if existing:
+            conn.execute("UPDATE users SET password=? WHERE username=?", (password, username))
+        else:
+            conn.execute(
+                "INSERT INTO users(username,password,created_at) VALUES(?,?,?)",
+                (username, password, datetime.now().isoformat(timespec="seconds"))
+            )
 
 
 def log(message):
-    conn = db()
-    conn.execute(
-        "INSERT INTO activity(message,created_at) VALUES(?,?)",
-        (str(message)[:500], now_iso())
-    )
-    conn.commit()
-    conn.close()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO activity(message,created_at) VALUES(?,?)",
+            (message, datetime.now().isoformat(timespec="seconds"))
+        )
 
 
 def login_required(fn):
     @wraps(fn)
     def wrapped(*args, **kwargs):
-        if not session.get("user_id"):
+        if not session.get("user"):
             return redirect(url_for("login"))
         return fn(*args, **kwargs)
     return wrapped
 
 
-STYLE = """
-:root{color-scheme:dark;--bg:#0b1220;--panel:#121e31;--line:#263954;--text:#edf4ff;--muted:#9fb0c8;--blue:#3988ed}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,Arial}
-header{padding:18px 22px;background:#101c30;border-bottom:1px solid var(--line);font-size:21px;font-weight:750}
-nav{display:flex;gap:10px;flex-wrap:wrap;padding:12px 22px;background:#0e192b;border-bottom:1px solid var(--line)}
-a{color:#8fc4ff;text-decoration:none}nav a{padding:8px 11px;border-radius:8px;color:#e6efff}nav a:hover{background:#203653}
-main{max-width:1100px;margin:auto;padding:20px}.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin:0 0 15px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.metric{font-size:30px;font-weight:800;color:#8fc4ff}
-label{display:block;margin:12px 0 5px;color:#c8d6e9}input,textarea,select{width:100%;padding:12px;border-radius:8px;border:1px solid #405675;background:#f4f7fb;color:#172033;font:inherit}
-textarea{min-height:150px;resize:vertical}button,.btn{display:inline-block;border:0;border-radius:8px;padding:10px 14px;background:var(--blue);color:white;font-weight:650;cursor:pointer}
-button:disabled{opacity:.5;cursor:not-allowed}.secondary{background:#344760}.danger{background:#a83c46}.muted{color:var(--muted);font-size:13px}.tag{display:inline-block;border-radius:20px;padding:4px 9px;background:#263e60;font-size:12px}
-.row{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.flash{padding:11px;border-radius:8px;background:#49391f;margin-bottom:10px}
-table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
-.actions{display:flex;gap:8px;flex-wrap:wrap}.content{white-space:pre-wrap;line-height:1.6;overflow-wrap:anywhere}
-@media(max-width:600px){main{padding:12px}header{padding:15px;font-size:19px}td,th{padding:7px;font-size:13px}}
+def generate_text(company, topic, instructions=""):
+    if not GROQ_API_KEY:
+        raise RuntimeError("Render-এ GROQ_API_KEY সেট করা নেই।")
+    if Groq is None:
+        raise RuntimeError("groq package ইনস্টল নেই। requirements.txt-এ groq যোগ করুন।")
+    client = Groq(api_key=GROQ_API_KEY)
+    prompt = f"""Create useful, original marketing/content copy. Do NOT invent customer reviews,
+testimonials, ratings, personal experiences, or claims that are not supported by the input.
+If asked for a review, instead create a neutral review-request message or a template clearly
+marked for a real customer to fill in.
+Company/business: {company}
+Topic: {topic}
+Additional factual instructions: {instructions}
+Write polished, readable content with a clear title and useful call to action.
+"""
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": "You are a careful professional content writing assistant. Never fabricate customer experiences or factual claims."},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0.7,
+        max_tokens=1200
+    )
+    return response.choices[0].message.content.strip()
+
+
+BASE = """
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} · ReviewPilot AI</title>
+<style>
+:root{--bg:#0b1020;--panel:#141c31;--panel2:#1a2540;--text:#eef3ff;--muted:#9eacc8;--blue:#5b8cff;--green:#26c281;--red:#ff647c;--line:#293652}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Arial,sans-serif}
+a{color:#9dbbff;text-decoration:none}a:hover{text-decoration:underline}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:16px 5%;background:#10182b;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-weight:800;font-size:20px;color:white}.navlinks{display:flex;gap:16px;flex-wrap:wrap}
+.wrap{max-width:1150px;margin:28px auto;padding:0 18px}.heading{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:27px;margin:0 0 8px}h2{font-size:19px;margin-top:0}.muted{color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin:22px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;margin:14px 0}
+.stat{font-size:32px;font-weight:800;margin:8px 0}.btn,button{display:inline-block;border:0;border-radius:9px;background:var(--blue);color:white;padding:11px 15px;font-weight:700;cursor:pointer;font-size:14px}
+.btn.secondary,button.secondary{background:#34415d}.btn.green,button.green{background:var(--green);color:#062317}.btn.red,button.red{background:var(--red);color:#2a0810}
+input,textarea,select{width:100%;background:#0d1527;color:var(--text);border:1px solid #34415d;border-radius:8px;padding:11px;margin:6px 0 14px;font:inherit}
+textarea{min-height:120px;resize:vertical}label{font-weight:700;color:#dce5fb}
+table{width:100%;border-collapse:collapse;overflow-wrap:anywhere}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted)}
+.badge{display:inline-block;padding:4px 9px;border-radius:30px;background:#2c3c5d;font-size:12px}
+.flash{background:#293c61;padding:12px 15px;border-radius:9px;margin:12px 0}
+.content{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1527;padding:16px;border-radius:10px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}.small{font-size:12px}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:650px){.two{grid-template-columns:1fr}.wrap{margin:18px auto}h1{font-size:23px}th,td{padding:8px}}
+</style></head><body>
+<div class="nav"><a class="brand" href="{{ url_for('dashboard') }}">⚡ ReviewPilot AI</a>
+<div class="navlinks">
+{% if session.get('user') %}
+<a href="{{ url_for('dashboard') }}">Dashboard</a><a href="{{ url_for('bulk') }}">Bulk Generator</a>
+<a href="{{ url_for('drafts') }}">Draft Library</a><a href="{{ url_for('companies') }}">Businesses</a>
+<a href="{{ url_for('queue') }}">Queue</a><a href="{{ url_for('activity') }}">Activity</a><a href="{{ url_for('logout') }}">Logout</a>
+{% endif %}</div></div>
+<div class="wrap">
+{% with messages=get_flashed_messages() %}{% for message in messages %}<div class="flash">{{ message }}</div>{% endfor %}{% endwith %}
+{{ body|safe }}
+</div></body></html>
 """
 
-SHELL = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{ title }} · ReviewPilot AI</title><style>""" + STYLE + """</style></head><body>
-<header>✦ ReviewPilot AI</header>
-{% if session.get('user_id') %}
-<nav>
-<a href="{{url_for('dashboard')}}">Dashboard</a>
-<a href="{{url_for('companies')}}">Companies</a>
-<a href="{{url_for('new_draft')}}">Create content</a>
-<a href="{{url_for('bulk_generate')}}">Bulk AI</a>
-<a href="{{url_for('drafts')}}">Draft library</a>
-<a href="{{url_for('automation')}}">Automation</a>
-<a href="{{url_for('export_csv')}}">CSV Export</a>
-<a href="{{url_for('activity')}}">Activity</a>
-<a href="{{url_for('logout')}}">Logout</a>
-</nav>
-{% endif %}
-<main>{% for m in get_flashed_messages() %}
-<div class="flash">{{m}}</div>{% endfor %}{{ body|safe }}</main></body></html>"""
 
-
-def page(body, title="Workspace"):
-    return render_template_string(SHELL, body=body, title=title)
-
-
-def generate_content(title, company, kind, length, facts):
-    api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        return None, "Groq API key missing. Add GROQ_API_KEY in Render Environment."
-    try:
-        from groq import Groq
-        client = Groq(api_key=api_key)
-        prompt = f"""Write an original {kind} of about {length} words for {company}.
-Title: {title}
-Use only these supplied company facts/source notes:
-{facts}
-Do not invent reviews, testimonials, ratings, purchases, personal experiences,
-product features, guarantees or factual claims. Mark anything needing verification.
-Write naturally and professionally."""
-        result = client.chat.completions.create(
-            model=os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-            messages=[
-                {"role": "system", "content": "Create truthful content only from supplied facts. Never fabricate customer experiences."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.6,
-            max_tokens=2500
-        )
-        text = result.choices[0].message.content
-        if not text:
-            return None, "Groq returned an empty response."
-        return text, None
-    except Exception as exc:
-        app.logger.exception("Groq generation error")
-        return None, "AI generation failed: " + str(exc)[:200]
-
-
-def save_draft(company_id, title, content, kind):
-    conn = db()
-    cur = conn.execute("""
-        INSERT INTO drafts(company_id,title,content,content_type,status,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?)
-    """, (company_id, title, content, kind, "Draft", now_iso(), now_iso()))
-    conn.commit()
-    draft_id = cur.lastrowid
-    conn.close()
-    log(f"Created draft #{draft_id}: {title}")
-    return draft_id
+def page(title, body, **context):
+    return render_template_string(BASE, title=title, body=body, **context)
 
 
 @app.route("/")
 def home():
-    return redirect(url_for("dashboard") if session.get("user_id") else url_for("login"))
+    return redirect(url_for("dashboard") if session.get("user") else url_for("login"))
 
 
 @app.route("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "app": APP_NAME}
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        conn = db()
-        user = conn.execute(
-            "SELECT * FROM users WHERE username=?",
-            (request.form.get("username", "").strip(),)
-        ).fetchone()
-        conn.close()
-        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        with db() as conn:
+            user = conn.execute(
+                "SELECT * FROM users WHERE username=? AND password=?",
+                (username, password)
+            ).fetchone()
+        if user:
             session.clear()
-            session["user_id"] = user["id"]
-            session["username"] = user["username"]
+            session["user"] = username
+            log(f"User {username} logged in")
             return redirect(url_for("dashboard"))
-        flash("Username or password did not match.")
-    body = """<section class="card" style="max-width:430px;margin:35px auto">
-    <h2>Admin Login</h2><form method="post">
-    <label>Username</label><input name="username" autocomplete="username" required>
-    <label>Password</label><input type="password" name="password" autocomplete="current-password" required>
-    <p><button>Login</button></p></form>
-    <p class="muted">Set ADMIN_USERNAME and ADMIN_PASSWORD in hosting Environment.</p></section>"""
-    return page(body, "Login")
+        flash("Login ভুল হয়েছে।")
+    body = """
+    <div class="card" style="max-width:430px;margin:70px auto">
+    <h1>Welcome back</h1><p class="muted">Sign in to your content workspace.</p>
+    <form method="post"><label>Username</label><input name="username" required>
+    <label>Password</label><input name="password" type="password" required>
+    <button style="width:100%">Login</button></form>
+    <p class="small muted">Default login: admin / admin123 — Render-এ ADMIN_USERNAME ও ADMIN_PASSWORD বদলে দিন।</p></div>"""
+    return page("Login", body)
 
 
 @app.route("/logout")
@@ -246,358 +246,274 @@ def logout():
 @app.route("/dashboard")
 @login_required
 def dashboard():
-    conn = db()
-    companies_count = conn.execute("SELECT COUNT(*) n FROM companies").fetchone()["n"]
-    drafts_count = conn.execute("SELECT COUNT(*) n FROM drafts").fetchone()["n"]
-    pending = conn.execute("SELECT COUNT(*) n FROM drafts WHERE status='Pending approval'").fetchone()["n"]
-    approved = conn.execute("SELECT COUNT(*) n FROM drafts WHERE status='Approved'").fetchone()["n"]
-    recent = conn.execute("""
-        SELECT d.*,c.name company FROM drafts d JOIN companies c ON c.id=d.company_id
-        ORDER BY d.id DESC LIMIT 10
-    """).fetchall()
-    conn.close()
-    body = f"""<h2>Dashboard</h2><div class="grid">
-    <div class="card"><div class="muted">Companies</div><div class="metric">{companies_count}</div></div>
-    <div class="card"><div class="muted">All drafts</div><div class="metric">{drafts_count}</div></div>
-    <div class="card"><div class="muted">Pending approval</div><div class="metric">{pending}</div></div>
-    <div class="card"><div class="muted">Approved</div><div class="metric">{approved}</div></div></div>
-    <section class="card"><div class="row"><h3>Quick actions</h3><div class="actions">
-    <a class="btn" href="{url_for('companies')}">Add company</a>
-    <a class="btn" href="{url_for('new_draft')}">Create content</a>
-    <a class="btn" href="{url_for('bulk_generate')}">Bulk AI</a></div></div><h3>Recent drafts</h3>"""
-    if recent:
-        for d in recent:
-            body += f'<p><a href="{url_for("draft_detail", draft_id=d["id"])}">{escape(d["title"])}</a> · {escape(d["company"])} · <span class="tag">{escape(d["status"])}</span></p>'
-    else:
-        body += '<p class="muted">No drafts yet.</p>'
-    body += "</section>"
-    return page(body, "Dashboard")
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM drafts").fetchone()[0]
+        pending = conn.execute("SELECT COUNT(*) FROM drafts WHERE status='draft'").fetchone()[0]
+        approved = conn.execute("SELECT COUNT(*) FROM drafts WHERE status='approved'").fetchone()[0]
+        companies = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
+        queued = conn.execute("SELECT COUNT(*) FROM automation_queue WHERE status='queued'").fetchone()[0]
+        recent = conn.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT 7").fetchall()
+    rows = "".join(
+        f"<tr><td><a href='/draft/{r['id']}'>#{r['id']} {escape(r['topic'])}</a></td>"
+        f"<td>{escape(r['company_name'] or '')}</td><td><span class='badge'>{escape(r['status'])}</span></td>"
+        f"<td>{escape(r['created_at'])}</td></tr>" for r in recent
+    ) or "<tr><td colspan='4'>এখনো কোনো draft নেই। Bulk Generator দিয়ে শুরু করুন।</td></tr>"
+    body = f"""
+    <div class="heading"><div><h1>Dashboard</h1><p class="muted">Your AI content workspace at a glance.</p></div>
+    <a class="btn" href="/bulk">＋ Create bulk content</a></div>
+    <div class="grid">
+    <div class="card"><div class="muted">Total Drafts</div><div class="stat">{total}</div></div>
+    <div class="card"><div class="muted">Waiting Review</div><div class="stat">{pending}</div></div>
+    <div class="card"><div class="muted">Approved</div><div class="stat">{approved}</div></div>
+    <div class="card"><div class="muted">Businesses</div><div class="stat">{companies}</div></div>
+    <div class="card"><div class="muted">Queue Pending</div><div class="stat">{queued}</div></div></div>
+    <div class="card"><h2>Recent Drafts</h2><table><tr><th>Draft</th><th>Business</th><th>Status</th><th>Created</th></tr>{rows}</table>
+    <div class="actions" style="margin-top:16px"><a class="btn" href="/bulk">Bulk Generator</a><a class="btn secondary" href="/drafts">Open Draft Library</a><a class="btn secondary" href="/export">Download CSV</a></div></div>"""
+    return page("Dashboard", body)
 
 
 @app.route("/companies", methods=["GET", "POST"])
 @login_required
 def companies():
-    conn = db()
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         website = request.form.get("website", "").strip()
-        facts = request.form.get("facts", "").strip()
-        if not name:
-            conn.close()
-            flash("Company name is required.")
-            return redirect(url_for("companies"))
-        conn.execute("INSERT INTO companies(name,website,facts,created_at) VALUES(?,?,?,?)",
-                     (name, website, facts, now_iso()))
-        conn.commit()
-        conn.close()
-        log("Added company: " + name)
-        flash("Company added.")
+        notes = request.form.get("notes", "").strip()
+        if name:
+            with db() as conn:
+                conn.execute("INSERT INTO companies(name,website,notes,created_at) VALUES(?,?,?,?)",
+                             (name, website, notes, datetime.now().isoformat(timespec="seconds")))
+            log(f"Business added: {name}")
+            flash("Business যোগ হয়েছে।")
         return redirect(url_for("companies"))
-    rows = conn.execute("SELECT * FROM companies ORDER BY name").fetchall()
-    conn.close()
-    body = """<section class="card"><h2>Company management</h2><form method="post">
-    <label>Company name</label><input name="name" required>
-    <label>Official website</label><input name="website" placeholder="https://example.com">
-    <label>Verified company facts</label><textarea name="facts" placeholder="Use official, verified information only."></textarea>
-    <button>Add company</button></form></section><section class="card"><h3>Saved companies</h3>"""
-    for r in rows:
-        body += f'<div class="row"><div><b>{escape(r["name"])}</b><p class="muted">{escape(r["website"] or "No website")}</p></div><a class="danger btn" href="{url_for("company_delete", company_id=r["id"])}" onclick="return confirm(\'Delete company and drafts?\')">Delete</a></div><hr>'
-    if not rows:
-        body += '<p class="muted">No companies added yet.</p>'
-    return page(body + "</section>", "Companies")
+    with db() as conn:
+        items = conn.execute("SELECT * FROM companies ORDER BY id DESC").fetchall()
+    rows = "".join(
+        f"<tr><td>{escape(r['name'])}</td><td>{escape(r['website'] or '')}</td><td>{escape(r['notes'] or '')}</td>"
+        f"<td><form method='post' action='/company/{r['id']}/delete'><button class='red'>Delete</button></form></td></tr>"
+        for r in items
+    ) or "<tr><td colspan='4'>কোনো business যোগ করা হয়নি।</td></tr>"
+    body = f"""<h1>Businesses</h1><div class="two"><div class="card"><h2>Add Business</h2>
+    <form method="post"><label>Name</label><input name="name" required><label>Website</label><input name="website">
+    <label>Facts / notes</label><textarea name="notes" placeholder="Only verified business details"></textarea><button>Add Business</button></form></div>
+    <div class="card"><h2>Saved Businesses</h2><table><tr><th>Name</th><th>Website</th><th>Notes</th><th></th></tr>{rows}</table></div></div>"""
+    return page("Businesses", body)
 
 
 @app.route("/company/<int:company_id>/delete", methods=["POST"])
 @login_required
 def company_delete(company_id):
-    conn = db()
-    conn.execute("DELETE FROM companies WHERE id=?", (company_id,))
-    conn.commit()
-    conn.close()
-    log(f"Deleted company #{company_id}")
-    flash("Company deleted.")
+    with db() as conn:
+        conn.execute("DELETE FROM companies WHERE id=?", (company_id,))
+    log(f"Business deleted: #{company_id}")
+    flash("Business মুছে ফেলা হয়েছে।")
     return redirect(url_for("companies"))
 
 
-def company_options(selected=None):
-    conn = db()
-    rows = conn.execute("SELECT id,name FROM companies ORDER BY name").fetchall()
-    conn.close()
-    return "".join(
-        f'<option value="{r["id"]}" {"selected" if selected and r["id"] == selected else ""}>{escape(r["name"])}</option>'
-        for r in rows
-    ), rows
-
-
-@app.route("/drafts/new", methods=["GET", "POST"])
+@app.route("/bulk", methods=["GET", "POST"])
 @login_required
-def new_draft():
-    options, companies_list = company_options()
+def bulk():
     if request.method == "POST":
-        company_id = request.form.get("company_id", type=int)
-        title = request.form.get("title", "").strip()
-        facts = request.form.get("facts", "").strip()
-        kind = request.form.get("kind", "Blog article")
-        length = request.form.get("length", "600")
-        conn = db()
-        company = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
-        conn.close()
-        if not company or not title or not facts:
-            flash("Select a company and enter title and verified facts.")
-            return redirect(url_for("new_draft"))
-        content, error = generate_content(title, company["name"], kind, length, facts)
-        if error:
-            flash(error)
-            return redirect(url_for("new_draft"))
-        draft_id = save_draft(company_id, title, content, kind)
-        return redirect(url_for("draft_detail", draft_id=draft_id))
-    body = f"""<section class="card"><h2>AI Content Generator</h2><form method="post">
-    <label>Company</label><select name="company_id" required>{options}</select>
-    <label>Title</label><input name="title" required>
-    <label>Content type</label><select name="kind"><option>Blog article</option><option>Product description</option><option>Customer support article</option><option>Social media post</option><option>Company announcement</option></select>
-    <label>Length</label><select name="length"><option value="300">300 words</option><option value="600" selected>600 words</option><option value="900">900 words</option></select>
-    <label>Verified facts/source notes</label><textarea name="facts" required></textarea><button {"disabled" if not companies_list else ""}>Generate draft</button></form></section>"""
-    if not companies_list:
-        body += '<section class="card">Add a company first in <a href="/companies">Company Management</a>.</section>'
-    return page(body, "Create content")
-
-
-@app.route("/bulk-generate", methods=["GET", "POST"])
-@login_required
-def bulk_generate():
-    options, companies_list = company_options()
-    if request.method == "POST":
-        company_id = request.form.get("company_id", type=int)
-        title_base = request.form.get("title", "").strip()
-        facts = request.form.get("facts", "").strip()
-        kind = request.form.get("kind", "Blog article")
-        length = request.form.get("length", "600")
-        quantity = max(1, min(request.form.get("quantity", 1, type=int) or 1, 10))
-        conn = db()
-        company = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
-        conn.close()
-        if not company or not title_base or not facts:
-            flash("Choose a company and provide a title and verified facts.")
-            return redirect(url_for("bulk_generate"))
-        made = 0
-        for i in range(quantity):
-            title = title_base if quantity == 1 else f"{title_base} - Version {i+1}"
-            content, error = generate_content(title, company["name"], kind, length, facts)
-            if error:
-                flash(f"Stopped after {made} draft(s): {error}")
-                break
-            save_draft(company_id, title, content, kind)
-            made += 1
-        flash(f"Bulk generation complete: {made} draft(s) created.")
+        topics_text = request.form.get("topics", "")
+        company = request.form.get("company", "").strip() or "Business"
+        instructions = request.form.get("instructions", "").strip()
+        topics = [line.strip() for line in topics_text.splitlines() if line.strip()]
+        if not topics:
+            flash("কমপক্ষে একটি topic লিখুন।")
+            return redirect(url_for("bulk"))
+        if len(topics) > 50:
+            flash("একবারে সর্বোচ্চ ৫০টি topic দিন।")
+            return redirect(url_for("bulk"))
+        batch_id = secrets.token_hex(5)
+        created = 0
+        for topic in topics:
+            try:
+                content = generate_text(company, topic, instructions)
+                now = datetime.now().isoformat(timespec="seconds")
+                with db() as conn:
+                    conn.execute("""INSERT INTO drafts(company_name,topic,content,status,batch_id,created_at,updated_at)
+                                    VALUES(?,?,?,'draft',?,?,?)""",
+                                 (company, topic, content, batch_id, now, now))
+                created += 1
+            except Exception as exc:
+                with db() as conn:
+                    conn.execute("""INSERT INTO automation_queue(company_name,topic,instructions,status,created_at)
+                                    VALUES(?,?,?,'failed',?)""",
+                                 (company, topic, instructions, datetime.now().isoformat(timespec="seconds")))
+                flash(f"'{topic}' তৈরি হয়নি: {str(exc)[:180]}")
+        if created:
+            log(f"Bulk batch {batch_id}: created {created} drafts for {company}")
+            flash(f"Batch complete: {created}টি draft তৈরি হয়েছে।")
         return redirect(url_for("drafts"))
-    body = f"""<section class="card"><h2>Bulk AI Draft Generation</h2>
-    <p class="muted">Creates up to 10 separate draft variations. Generated content is saved as drafts for review, not auto-published.</p>
-    <form method="post"><label>Company</label><select name="company_id" required>{options}</select>
-    <label>Base title</label><input name="title" required>
-    <label>Content type</label><select name="kind"><option>Blog article</option><option>Product description</option><option>Social media post</option><option>Company announcement</option></select>
-    <label>Length</label><select name="length"><option value="300">300</option><option value="600" selected>600</option><option value="900">900</option></select>
-    <label>Number of drafts (max 10)</label><input type="number" name="quantity" min="1" max="10" value="3" required>
-    <label>Verified facts</label><textarea name="facts" required></textarea><button {"disabled" if not companies_list else ""}>Generate bulk drafts</button></form></section>"""
-    return page(body, "Bulk AI")
+    body = """<h1>Bulk AI Generator</h1><p class="muted">একসাথে একাধিক topic দিয়ে draft তৈরি করুন। প্রতিটি topic আলাদা লাইনে লিখুন।</p>
+    <div class="card"><form method="post"><label>Business / Brand Name</label><input name="company" placeholder="Your business name">
+    <label>Topics (one per line, up to 50)</label><textarea name="topics" required placeholder="Website homepage introduction&#10;Facebook post about services&#10;Email campaign for new customers"></textarea>
+    <label>Verified facts / extra instructions</label><textarea name="instructions" placeholder="Business details, tone, audience, facts to include"></textarea>
+    <button>Generate Bulk Drafts</button></form></div>
+    <div class="card"><h2>Bulk CSV Upload</h2><p>CSV columns: <code>company,topic,instructions</code>. Upload করলে topics queue-তে যোগ হবে।</p>
+    <form method="post" action="/upload-csv" enctype="multipart/form-data"><input type="file" name="file" accept=".csv" required><button class="secondary">Upload CSV to Queue</button></form></div>
+    <p class="small muted">এটি content drafts তৈরি করে—ভুয়া customer reviews বা testimonial তৈরি করে না।</p>"""
+    return page("Bulk Generator", body)
+
+
+@app.route("/upload-csv", methods=["POST"])
+@login_required
+def upload_csv():
+    file = request.files.get("file")
+    if not file or not file.filename.lower().endswith(".csv"):
+        flash("একটি .csv ফাইল দিন।")
+        return redirect(url_for("bulk"))
+    try:
+        stream = io.StringIO(file.stream.read().decode("utf-8-sig"))
+        reader = csv.DictReader(stream)
+        count = 0
+        with db() as conn:
+            for row in reader:
+                company = (row.get("company") or "Business").strip()
+                topic = (row.get("topic") or row.get("title") or "").strip()
+                instructions = (row.get("instructions") or row.get("facts") or "").strip()
+                if topic:
+                    conn.execute("""INSERT INTO automation_queue(company_name,topic,instructions,status,created_at)
+                                    VALUES(?,?,?,'queued',?)""",
+                                 (company, topic, instructions, datetime.now().isoformat(timespec="seconds")))
+                    count += 1
+                if count >= 200:
+                    break
+        log(f"CSV uploaded: {count} queue items")
+        flash(f"CSV থেকে {count}টি item queue-তে যোগ হয়েছে।")
+    except Exception as exc:
+        flash(f"CSV পড়তে সমস্যা: {str(exc)[:180]}")
+    return redirect(url_for("queue"))
+
+
+@app.route("/queue")
+@login_required
+def queue():
+    with db() as conn:
+        items = conn.execute("SELECT * FROM automation_queue ORDER BY id DESC LIMIT 300").fetchall()
+    rows = "".join(
+        f"<tr><td>{r['id']}</td><td>{escape(r['company_name'])}</td><td>{escape(r['topic'])}</td>"
+        f"<td><span class='badge'>{escape(r['status'])}</span></td><td>{escape(r['created_at'])}</td></tr>"
+        for r in items
+    ) or "<tr><td colspan='5'>Queue খালি। CSV upload করে item যোগ করুন।</td></tr>"
+    body = f"""<div class="heading"><h1>Automation Queue</h1><a class="btn" href="/queue/process">Process Queue</a></div>
+    <div class="card"><p class="muted">CSV upload থেকে আসা queued items একে একে generate করুন।</p>
+    <table><tr><th>ID</th><th>Business</th><th>Topic</th><th>Status</th><th>Added</th></tr>{rows}</table></div>"""
+    return page("Queue", body)
+
+
+@app.route("/queue/process")
+@login_required
+def process_queue():
+    with db() as conn:
+        items = conn.execute("SELECT * FROM automation_queue WHERE status='queued' ORDER BY id LIMIT 20").fetchall()
+    made = 0
+    for item in items:
+        try:
+            content = generate_text(item["company_name"], item["topic"], item["instructions"])
+            now = datetime.now().isoformat(timespec="seconds")
+            with db() as conn:
+                cur = conn.execute("""INSERT INTO drafts(company_name,topic,content,status,batch_id,created_at,updated_at)
+                                     VALUES(?,?,?,'draft','csv-queue',?,?)""",
+                                  (item["company_name"], item["topic"], content, now, now))
+                conn.execute("UPDATE automation_queue SET status='done',draft_id=? WHERE id=?",
+                             (cur.lastrowid, item["id"]))
+            made += 1
+        except Exception as exc:
+            with db() as conn:
+                conn.execute("UPDATE automation_queue SET status='failed' WHERE id=?", (item["id"],))
+            flash(f"Queue item #{item['id']} failed: {str(exc)[:130]}")
+    if made:
+        log(f"Queue processed: {made} drafts generated")
+        flash(f"Queue থেকে {made}টি draft তৈরি হয়েছে।")
+    else:
+        flash("Process করার মতো queued item নেই বা generation error হয়েছে।")
+    return redirect(url_for("queue"))
 
 
 @app.route("/drafts")
 @login_required
 def drafts():
-    conn = db()
-    rows = conn.execute("SELECT d.*,c.name company FROM drafts d JOIN companies c ON c.id=d.company_id ORDER BY d.id DESC").fetchall()
-    conn.close()
-    body = "<h2>Draft Library</h2>"
-    if not rows:
-        body += '<section class="card muted">No drafts yet.</section>'
-    for d in rows:
-        preview = escape((d["content"] or "")[:350])
-        body += f"""<section class="card"><div class="row"><h3>{escape(d['title'])}</h3><span class="tag">{escape(d['status'])}</span></div>
-        <p class="muted">{escape(d['company'])} · {escape(d['content_type'])} · {len((d['content'] or '').split())} words</p>
-        <p class="content">{preview}...</p><a class="btn" href="{url_for('draft_detail', draft_id=d['id'])}">Open draft</a></section>"""
-    return page(body, "Draft Library")
+    status = request.args.get("status", "")
+    with db() as conn:
+        if status in ("draft", "approved", "rejected"):
+            items = conn.execute("SELECT * FROM drafts WHERE status=? ORDER BY id DESC", (status,)).fetchall()
+        else:
+            items = conn.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT 500").fetchall()
+    rows = "".join(
+        f"<tr><td>#{r['id']} {escape(r['topic'])}</td>"
+        f"<td>{escape(r['company_name'] or '')}</td><td><span class='badge'>{escape(r['status'])}</span></td>"
+        f"<td>{escape(r['updated_at'] or r['created_at'])}</td>"
+        f"<td><a class='btn' href='{url_for('draft_detail', draft_id=r['id'])}'>Edit Draft</a></td></tr>" for r in items
+    ) or "<tr><td colspan='5'>কোনো draft নেই।</td></tr>"
+    body = f"""<div class="heading"><h1>Draft Library</h1><a class="btn" href="/export">Export CSV</a></div>
+    <div class="actions"><a class="btn secondary" href="/drafts">All</a><a class="btn secondary" href="/drafts?status=draft">Draft</a>
+    <a class="btn secondary" href="/drafts?status=approved">Approved</a><a class="btn secondary" href="/drafts?status=rejected">Rejected</a></div>
+    <div class="card"><table><tr><th>Draft</th><th>Business</th><th>Status</th><th>Updated</th><th>Edit</th></tr>{rows}</table></div>"""
+    return page("Draft Library", body)
 
 
 @app.route("/draft/<int:draft_id>", methods=["GET", "POST"])
 @login_required
 def draft_detail(draft_id):
-    conn = db()
-    draft = conn.execute("SELECT * FROM drafts WHERE id=?", (draft_id,)).fetchone()
-    if not draft:
-        conn.close()
-        abort(404)
+    with db() as conn:
+        item = conn.execute("SELECT * FROM drafts WHERE id=?", (draft_id,)).fetchone()
+    if not item:
+        flash("Draft পাওয়া যায়নি।")
+        return redirect(url_for("drafts"))
     if request.method == "POST":
         action = request.form.get("action", "save")
-        content = request.form.get("content", draft["content"])
-        status = draft["status"]
-        if action == "submit":
-            status = "Pending approval"
-        elif action == "approve":
-            status = "Approved"
+        content = request.form.get("content", item["content"])
+        status = item["status"]
+        if action == "approve":
+            status = "approved"
         elif action == "reject":
-            status = "Rejected"
+            status = "rejected"
         elif action == "reset":
-            status = "Draft"
-        conn.execute("UPDATE drafts SET content=?,status=?,updated_at=? WHERE id=?",
-                     (content, status, now_iso(), draft_id))
-        conn.commit()
-        conn.close()
-        log(f"Updated draft #{draft_id}; status: {status}")
-        flash("Draft updated.")
+            status = "draft"
+        now = datetime.now().isoformat(timespec="seconds")
+        with db() as conn:
+            conn.execute("UPDATE drafts SET content=?,status=?,updated_at=? WHERE id=?",
+                         (content, status, now, draft_id))
+        log(f"Draft #{draft_id} updated: {action}")
+        flash("Saved successfully! Draft content and status updated.")
         return redirect(url_for("draft_detail", draft_id=draft_id))
-    conn.close()
-    body = f"""<section class="card"><div class="row"><h2>{escape(draft['title'])}</h2><span class="tag">{escape(draft['status'])}</span></div>
-    <p class="muted">{escape(draft['content_type'])} · Draft #{draft_id}</p><form method="post">
-    <label>Content</label><textarea name="content" style="min-height:360px">{escape(draft['content'])}</textarea>
-    <div class="actions"><button class="secondary" name="action" value="save">Save edits</button><button name="action" value="submit">Submit for approval</button><button name="action" value="approve">Approve</button><button class="danger" name="action" value="reject">Reject</button><button class="secondary" name="action" value="reset">Return to Draft</button></div></form></section>
-    <p class="muted">Approval is internal workflow only. Publishing requires authorized platform API access and compliance with that platform's rules.</p>"""
-    return page(body, "Draft Detail")
+    body = f"""<h1>Draft #{item['id']}</h1><p class="muted">{escape(item['company_name'] or '')} · {escape(item['topic'])}
+    · <span class="badge">{escape(item['status'])}</span></p><div class="card"><form method="post">
+    <label>Edit content</label><textarea name="content" style="min-height:380px">{escape(item['content'])}</textarea>
+    <div class="actions"><button name="action" value="save">Save Draft</button><button class="green" name="action" value="approve">Approve</button>
+    <button class="red" name="action" value="reject">Reject</button><button class="secondary" name="action" value="reset">Reset Status</button>
+    <a class="btn secondary" href="/drafts">Back to Library</a></div></form></div>"""
+    return page(f"Draft #{draft_id}", body)
 
 
-@app.route("/automation", methods=["GET", "POST"])
+@app.route("/export")
 @login_required
-def automation():
-    options, companies_list = company_options()
-    conn = db()
-    settings = conn.execute("SELECT * FROM automation_settings WHERE id=1").fetchone()
-    if request.method == "POST":
-        enabled = 1 if request.form.get("enabled") == "on" else 0
-        company_id = request.form.get("company_id", type=int)
-        kind = request.form.get("kind", "Blog article")
-        prefix = request.form.get("title_prefix", "").strip() or "Scheduled content"
-        facts = request.form.get("facts", "").strip()
-        quantity = max(1, min(request.form.get("quantity", 1, type=int) or 1, 5))
-        interval = max(1, min(request.form.get("interval_hours", 24, type=int) or 24, 720))
-        next_run = now_iso() if enabled else ""
-        conn.execute("""UPDATE automation_settings SET enabled=?,company_id=?,content_type=?,title_prefix=?,facts=?,quantity=?,interval_hours=?,next_run=? WHERE id=1""",
-                     (enabled, company_id, kind, prefix, facts, quantity, interval, next_run))
-        conn.commit()
-        conn.close()
-        log("Automation settings saved; enabled=" + str(enabled))
-        flash("Automation settings saved. When enabled, the scheduler checks for due jobs periodically while the web process is running.")
-        return redirect(url_for("automation"))
-    conn.close()
-    body = f"""<section class="card"><h2>Scheduled Draft Automation</h2>
-    <p class="muted">This creates drafts on a schedule. It does not post reviews or publish automatically. Render may restart/sleep, so this in-process scheduler is not a guaranteed always-on scheduler; use an external cron/worker for reliable timing.</p>
-    <form method="post"><label><input type="checkbox" name="enabled" style="width:auto" {"checked" if settings["enabled"] else ""}> Enable scheduled draft creation</label>
-    <label>Company</label><select name="company_id" required>{options}</select>
-    <label>Title prefix</label><input name="title_prefix" value="{escape(settings['title_prefix'])}" required>
-    <label>Content type</label><select name="kind"><option>Blog article</option><option>Product description</option><option>Social media post</option><option>Company announcement</option></select>
-    <label>Drafts per run (max 5)</label><input type="number" name="quantity" min="1" max="5" value="{settings['quantity']}">
-    <label>Run interval (hours)</label><input type="number" name="interval_hours" min="1" max="720" value="{settings['interval_hours']}">
-    <label>Verified facts</label><textarea name="facts" required>{escape(settings['facts'])}</textarea>
-    <button {"disabled" if not companies_list else ""}>Save automation</button></form></section>
-    <section class="card"><h3>Run automation now</h3><form method="post" action="{url_for('automation_run')}"><button class="secondary">Run now</button></form></section>"""
-    return page(body, "Automation")
-
-
-@app.route("/automation/run", methods=["POST"])
-@login_required
-def automation_run():
-    conn = db()
-    settings = conn.execute("SELECT * FROM automation_settings WHERE id=1").fetchone()
-    company = conn.execute("SELECT * FROM companies WHERE id=?", (settings["company_id"],)).fetchone() if settings["company_id"] else None
-    conn.close()
-    if not company or not settings["facts"].strip():
-        flash("Automation needs a saved company and verified facts.")
-        return redirect(url_for("automation"))
-    made = 0
-    for i in range(max(1, min(settings["quantity"], 5))):
-        title = settings["title_prefix"] + " " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M") + (f" #{i+1}" if settings["quantity"] > 1 else "")
-        content, error = generate_content(title, company["name"], settings["content_type"], 600, settings["facts"])
-        if error:
-            flash(error)
-            break
-        save_draft(company["id"], title, content, settings["content_type"])
-        made += 1
-    conn = db()
-    conn.execute("UPDATE automation_settings SET last_run=?,next_run=? WHERE id=1",
-                 (now_iso(), datetime.now(timezone.utc).timestamp() + settings["interval_hours"] * 3600))
-    conn.commit()
-    conn.close()
-    flash(f"Automation run created {made} draft(s).")
-    return redirect(url_for("automation"))
-
-
-@app.route("/export.csv")
-@login_required
-def export_csv():
-    conn = db()
-    rows = conn.execute("SELECT d.id,d.title,c.name company,d.content_type,d.status,d.content,d.created_at,d.updated_at FROM drafts d JOIN companies c ON c.id=d.company_id ORDER BY d.id DESC").fetchall()
-    conn.close()
+def export():
+    with db() as conn:
+        items = conn.execute("SELECT id,company_name,topic,content,status,batch_id,created_at,updated_at FROM drafts ORDER BY id DESC").fetchall()
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["id", "title", "company", "content_type", "status", "content", "created_at", "updated_at"])
-    for r in rows:
-        writer.writerow([r[k] for k in ["id","title","company","content_type","status","content","created_at","updated_at"]])
-    return Response(output.getvalue(), mimetype="text/csv",
-                    headers={"Content-Disposition": "attachment; filename=reviewpilot_drafts.csv"})
+    writer.writerow(["id", "company", "topic", "content", "status", "batch_id", "created_at", "updated_at"])
+    writer.writerows([tuple(row) for row in items])
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=reviewpilot_drafts.csv"}
+    )
 
 
 @app.route("/activity")
 @login_required
 def activity():
-    conn = db()
-    rows = conn.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 100").fetchall()
-    conn.close()
-    body = "<section class='card'><h2>Activity History</h2>"
-    for r in rows:
-        body += f"<p>{escape(r['created_at'])} · {escape(r['message'])}</p><hr>"
-    if not rows:
-        body += "<p class='muted'>No activity yet.</p>"
-    return page(body + "</section>", "Activity")
-
-
-# Lightweight in-process scheduler: Render restarts can interrupt it.
-_scheduler_started = False
-_scheduler_lock = threading.Lock()
-
-
-def scheduler_loop():
-    while True:
-        try:
-            conn = db()
-            settings = conn.execute("SELECT * FROM automation_settings WHERE id=1").fetchone()
-            conn.close()
-            if settings and settings["enabled"] and settings["next_run"]:
-                try:
-                    due = datetime.fromisoformat(settings["next_run"]).timestamp() <= time.time()
-                except (ValueError, TypeError):
-                    due = False
-                if due:
-                    conn = db()
-                    company = conn.execute("SELECT * FROM companies WHERE id=?", (settings["company_id"],)).fetchone() if settings["company_id"] else None
-                    conn.close()
-                    if company and settings["facts"].strip():
-                        for i in range(max(1, min(settings["quantity"], 5))):
-                            title = settings["title_prefix"] + " " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M") + (f" #{i+1}" if settings["quantity"] > 1 else "")
-                            content, error = generate_content(title, company["name"], settings["content_type"], 600, settings["facts"])
-                            if error:
-                                log("Scheduled automation failed: " + error)
-                                break
-                            save_draft(company["id"], title, content, settings["content_type"])
-                    conn = db()
-                    conn.execute("UPDATE automation_settings SET last_run=?,next_run=? WHERE id=1",
-                                 (now_iso(), datetime.now(timezone.utc).timestamp() + settings["interval_hours"] * 3600))
-                    conn.commit()
-                    conn.close()
-                    log("Scheduled automation cycle finished.")
-        except Exception:
-            app.logger.exception("Scheduler loop failure")
-        time.sleep(60)
-
-
-def start_scheduler():
-    global _scheduler_started
-    with _scheduler_lock:
-        if not _scheduler_started and os.environ.get("DISABLE_SCHEDULER") != "1":
-            _scheduler_started = True
-            thread = threading.Thread(target=scheduler_loop, daemon=True)
-            thread.start()
+    with db() as conn:
+        items = conn.execute("SELECT * FROM activity ORDER BY id DESC LIMIT 250").fetchall()
+    rows = "".join(f"<tr><td>{escape(r['created_at'])}</td><td>{escape(r['message'])}</td></tr>" for r in items)
+    body = f"<h1>Activity Log</h1><div class='card'><table><tr><th>Time</th><th>Event</th></tr>{rows}</table></div>"
+    return page("Activity", body)
 
 
 init_db()
-start_scheduler()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
